@@ -14,8 +14,14 @@ import boto3
 
 from sagemaker.core.resources import HubContent
 from sagemaker.train.constants import get_sagemaker_hub_name
+from sagemaker.train.recipe_resolver import RecipeResolver
 
 logger = logging.getLogger(__name__)
+
+
+class NoRecipeError(ValueError):
+    """Raised when get_resolved_recipe has no recipe, overrides, or user-set hyperparameters."""
+    pass
 
 
 def _is_nova_model(model_id: str) -> bool:
@@ -337,21 +343,188 @@ def _extract_eval_override_options(
     return extracted_params
 
 
-def _build_recipe_keyword(recipe_type: str, technique: str) -> str:
-    """Build the ``@recipe:`` search keyword for a recipe type and technique.
+def get_resolved_recipe_from_context(
+    recipe_path: Optional[str],
+    overrides: Optional[Dict[str, Any]],
+    hyperparameters,
+    resolved_cache: Optional[Dict[str, Any]],
+    template_section: str,
+    protected_keys: Optional[set] = None,
+    full_recipe_template: Optional[Dict[str, Any]] = None,
+    compute=None,
+) -> Dict[str, Any]:
+    """Resolve a recipe using the standard pre-resolution pattern.
 
-    The hub tags recipes as ``@recipe:{type}_{technique}_{strategy}`` (all
-    lowercase).  We match on the ``@recipe:{type}_{technique}_`` prefix so
-    the strategy component (e.g. ``lora``) is ignored.
+    Shared helper used by BaseTrainer.get_resolved_recipe() and
+    BaseEvaluator.get_resolved_recipe(). Handles:
+      1. Returning a cached result if available.
+      2. Merging user-set hyperparameters into overrides (highest precedence).
+         When overrides already exist, user-set values are layered on top.
+         When neither recipe nor overrides are provided, user-set values
+         become the sole overrides.
+      3. Extracting override_spec from hyperparameters._specs.
+      4. Delegating to resolve_recipe() for the 3-level merge.
+
+    Precedence (highest wins):
+      1. Direct hyperparameter assignments (trainer.hyperparameters.x = val)
+      2. Programmatic overrides dict (overrides={"training_config": {...}})
+      3. User recipe YAML (recipe="path/to/recipe.yaml")
+      4. Base defaults (Hub spec defaults from override_spec)
+
+    Args:
+        recipe_path: Path to a user recipe YAML (local or S3), or None.
+        overrides: Programmatic override dict, or None.
+        hyperparameters: The FineTuningOptions-like object (must have ``_specs``,
+            ``_user_set`` attributes). May be None.
+        resolved_cache: Previously resolved recipe dict (returned as-is if not None).
+        template_section: Top-level key for the recipe template
+            (e.g. ``"training_config"`` for trainers, ``"inference"`` for evaluators).
+        protected_keys: Set of keys that cannot be overridden by user recipe/overrides.
+        full_recipe_template: Optional full recipe dict from Hub. When provided,
+            used as the base layer instead of the synthetic template.
+        compute: Optional compute configuration. None indicates SMTJServerless.
+
+    Returns:
+        Fully resolved recipe dict (deep copy).
+
+    Raises:
+        ValueError: If no recipe, overrides, or direct hyperparameter assignments
+            are available.
+    """
+    import copy
+
+    if resolved_cache is not None:
+        return copy.deepcopy(resolved_cache)
+
+    # Merge user-set hyperparameters into overrides. When overrides already
+    # exist, user-set values are layered on top (highest precedence). When
+    # neither recipe nor overrides are provided, user-set values become the
+    # sole overrides so resolution still works.
+    user_set = getattr(hyperparameters, '_user_set', None) if hyperparameters else None
+    if isinstance(user_set, set) and user_set:
+        user_values = {
+            k: getattr(hyperparameters, k)
+            for k in user_set
+            if getattr(hyperparameters, k, None) is not None
+        }
+        if user_values:
+            if overrides:
+                # Layer user-set values on top of existing overrides
+                overrides = copy.deepcopy(overrides)
+                section = overrides.setdefault(template_section, {})
+                section.update(user_values)
+            else:
+                overrides = {template_section: user_values}
+
+    if not recipe_path and not overrides:
+        raise NoRecipeError(
+            "get_resolved_recipe() requires a 'recipe', 'overrides', or direct "
+            "hyperparameter assignments (e.g. .hyperparameters.x = val) "
+            "to be provided."
+        )
+
+    override_spec = {}
+    if hyperparameters and hasattr(hyperparameters, '_specs'):
+        override_spec = hyperparameters._specs
+
+    frt = full_recipe_template
+    if frt is None:
+        frt_candidate = getattr(hyperparameters, '_full_recipe_template', None) if hyperparameters else None
+        if isinstance(frt_candidate, dict):
+            frt = frt_candidate
+
+    resolved = resolve_recipe(
+        recipe_path=recipe_path,
+        overrides=overrides,
+        override_spec=override_spec,
+        template_section=template_section,
+        protected_keys=protected_keys,
+        full_recipe_template=frt,
+        compute=compute,
+    )
+
+    return resolved
+
+
+def resolve_recipe(
+    recipe_path: Optional[str],
+    overrides: Optional[Dict[str, Any]],
+    override_spec: Dict[str, Any],
+    template_section: str,
+    protected_keys: Optional[set] = None,
+    full_recipe_template: Optional[Dict[str, Any]] = None,
+    compute = None,
+) -> Dict[str, Any]:
+    """Resolve a recipe configuration through the 3-level merge pipeline.
+
+    Shared logic used by both BaseTrainer.get_resolved_recipe() and
+    BaseEvaluator.get_resolved_recipe().
+
+    Args:
+        recipe_path: Path to user recipe YAML (local or S3), or None.
+        overrides: Programmatic override dict, or None.
+        override_spec: Flat dict of parameter specs (type/min/max/enum/default)
+            typically from hyperparameters._specs.
+        template_section: Top-level key for the recipe template
+            (e.g. "training_config" for trainers, "inference" for evaluators).
+        protected_keys: Set of keys that cannot be overridden by user recipe
+            or overrides.
+        full_recipe_template: Optional full recipe dict from Hub
+            (SmtjRecipeTemplateS3Uri). When provided, used as the base layer
+            instead of the synthetic template — enables overriding any key in
+            the full recipe, not just the spec-exposed subset.
+        compute: Optional compute configuration (Compute/TrainingJobCompute
+            or HyperPodCompute). None indicates SMTJServerless platform.
+
+    Returns:
+        Fully resolved recipe dict.
+
+    Raises:
+        ValueError: If neither recipe_path nor overrides are provided, or
+            if validation fails.
+    """
+    if not recipe_path and not overrides:
+        raise ValueError(
+            "resolve_recipe() requires a 'recipe' or 'overrides' to be provided."
+        )
+
+    recipe_template: Dict[str, Any] = {template_section: {}}
+    for key in override_spec:
+        recipe_template[template_section][key] = "{{" + key + "}}"
+
+    resolver = RecipeResolver(
+        recipe_template=recipe_template,
+        override_spec=override_spec,
+        user_recipe_path=recipe_path,
+        overrides=overrides,
+        protected_keys=protected_keys or set(),
+        full_recipe_template=full_recipe_template,
+        compute=compute,
+    )
+
+    return resolver.resolve()
+
+
+def _build_recipe_keyword(recipe_type: str, technique: str) -> str:
+    """Build the base ``@recipe:`` search keyword for a recipe type and technique.
+
+    The hub tags recipes as either ``@recipe:{type}_{technique}_{strategy}``
+    (e.g. ``@recipe:finetuning_sft_lora``) or, for techniques with no strategy
+    component, the bare ``@recipe:{type}_{technique}`` (e.g.
+    ``@recipe:finetuning_cpt``) — all lowercase. This returns the base
+    ``@recipe:{type}_{technique}`` form (no trailing underscore); callers match
+    it exactly OR as a ``{base}_`` prefix so the optional strategy component is
+    ignored without matching an unrelated technique that merely shares a prefix
+    (e.g. base ``..._rl`` must not match ``..._rlvr_...``).
 
     Args:
         recipe_type: ``"FineTuning"`` or ``"Evaluation"``.
         technique: Technique value, e.g. ``"MTRL"`` or ``"MTRLEvaluation"``.
 
     Returns:
-        Lowercase keyword prefix string, e.g. ``"@recipe:finetuning_mtrl_"``.
+        Lowercase base keyword string, e.g. ``"@recipe:finetuning_mtrl"``.
     """
-    return f"@recipe:{recipe_type}_{technique}_".lower()
+    return f"@recipe:{recipe_type}_{technique}".lower()
 
 
 def _list_hub_models_by_recipe(
@@ -384,7 +557,7 @@ def _list_hub_models_by_recipe(
             f"recipe_type must be 'FineTuning' or 'Evaluation', got: {recipe_type!r}"
         )
 
-    keyword_prefix = _build_recipe_keyword(recipe_type, technique)
+    keyword_base = _build_recipe_keyword(recipe_type, technique)
 
     region = (getattr(session, "region_name", None) or 
               getattr(getattr(session, "boto_session", None), "region_name", None) or
@@ -409,7 +582,14 @@ def _list_hub_models_by_recipe(
             if not content_name:
                 continue
             keywords = summary.get("HubContentSearchKeywords", [])
-            if any(kw.lower().startswith(keyword_prefix) for kw in keywords):
+            # Match the bare base keyword (techniques with no strategy component,
+            # e.g. "@recipe:finetuning_cpt") OR the "{base}_{strategy}" form
+            # (e.g. "@recipe:finetuning_sft_lora"). The "{base}_" guard prevents
+            # matching an unrelated technique that merely shares a prefix.
+            if any(
+                (kwl := kw.lower()) == keyword_base or kwl.startswith(keyword_base + "_")
+                for kw in keywords
+            ):
                 matched_models.append(content_name)
 
         next_token = response.get("NextToken")

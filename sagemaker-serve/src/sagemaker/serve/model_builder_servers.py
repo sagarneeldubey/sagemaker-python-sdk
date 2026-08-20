@@ -16,6 +16,7 @@ This module provides the ModelBuilder class, which offers a unified interface fo
 and deploying machine learning models across different model servers and deployment modes.
 It supports various frameworks including PyTorch, TensorFlow, HuggingFace, XGBoost, and more.
 """
+
 from __future__ import absolute_import, annotations
 
 import os
@@ -25,6 +26,7 @@ from typing import Union
 # SageMaker core imports
 from sagemaker.core.resources import Model, Endpoint
 from sagemaker.core.utils.utils import logger
+from sagemaker.core.common_utils import _is_s3_uri
 
 
 # SageMaker serve imports
@@ -36,7 +38,10 @@ from sagemaker.serve.utils.local_hardware import (
     _get_gpu_info_fallback,
 )
 from sagemaker.serve.utils.hf_utils import _get_model_config_properties_from_hf
-from sagemaker.serve.detector.image_detector import _get_model_base, _detect_framework_and_version
+from sagemaker.serve.detector.image_detector import (
+    _get_model_base,
+    _detect_framework_and_version,
+)
 from sagemaker.serve.detector.pickler import save_pkl
 from sagemaker.serve.utils.types import ModelServer
 
@@ -48,11 +53,15 @@ from sagemaker.serve.model_server.djl_serving.utils import (
 from sagemaker.serve.model_server.tgi.utils import _get_default_tgi_configurations
 from sagemaker.serve.model_server.tgi.prepare import prepare_tgi_js_resources
 from sagemaker.serve.model_server.djl_serving.prepare import prepare_djl_js_resources
-from sagemaker.serve.model_server.multi_model_server.prepare import prepare_mms_js_resources
+from sagemaker.serve.model_server.multi_model_server.prepare import (
+    prepare_mms_js_resources,
+)
 
 # Model server preparation
 from sagemaker.serve.model_server.torchserve.prepare import prepare_for_torchserve
-from sagemaker.serve.model_server.tensorflow_serving.prepare import prepare_for_tf_serving
+from sagemaker.serve.model_server.tensorflow_serving.prepare import (
+    prepare_for_tf_serving,
+)
 from sagemaker.serve.model_server.smd.prepare import prepare_for_smd
 from sagemaker.serve.model_server.multi_model_server.prepare import prepare_for_mms
 
@@ -70,7 +79,6 @@ SAGEMAKER_OUTPUT_LOCATION = "sagemaker_s3_output"
 
 
 class _ModelBuilderServers(object):
-
     def _build_for_model_server(self) -> Model:
         """Build model using explicit model server configuration.
 
@@ -109,6 +117,14 @@ class _ModelBuilderServers(object):
             return self._build_for_tei()
         elif self.model_server == ModelServer.TGI:
             return self._build_for_tgi()
+        elif self.model_server == ModelServer.VLLM:
+            return self._build_for_vllm()
+        elif self.model_server == ModelServer.SGLANG:
+            return self._build_for_sglang()
+        elif self.model_server == ModelServer.VLLM_OMNI:
+            return self._build_for_vllm_omni()
+        elif self.model_server == ModelServer.LLAMACPP:
+            return self._build_for_llamacpp()
         elif self.model_server == ModelServer.MMS:
             return self._build_for_transformers()
         elif self.model_server == ModelServer.SMD:
@@ -205,11 +221,25 @@ class _ModelBuilderServers(object):
 
         from sagemaker.serve.model_server.tgi.prepare import _create_dir_structure
 
-        _create_dir_structure(self.model_path)
+        # Detect an S3 weight source from model_path before any local directory is
+        # created. TGI's HF_MODEL_ID does not accept an S3 URI, so an S3 source is
+        # attached as an uncompressed ModelDataSource (mounted at /opt/ml/model)
+        # instead of being downloaded from the HuggingFace Hub.
+        s3_model_source = self.model_path if _is_s3_uri(self.model_path) else None
+
+        # Skip the local mkdir for an S3 source so we do not create a literal
+        # local "s3:/..." directory tree; only create it for genuine local paths.
+        if not s3_model_source:
+            _create_dir_structure(self.model_path)
 
         if isinstance(self.model, str) and not self._is_jumpstart_model_id():
             # Configure HuggingFace model for TGI
-            self.env_vars.setdefault("HF_MODEL_ID", self.model)
+            if s3_model_source:
+                # Weights are mounted at /opt/ml/model; do not download from the Hub.
+                self.env_vars.setdefault("HF_MODEL_ID", "/opt/ml/model")
+                self.env_vars.setdefault("HF_HUB_OFFLINE", "1")
+            else:
+                self.env_vars.setdefault("HF_MODEL_ID", self.model)
 
             self.hf_model_config = _get_model_config_properties_from_hf(
                 self.model, self.env_vars.get("HUGGING_FACE_HUB_TOKEN")
@@ -252,6 +282,11 @@ class _ModelBuilderServers(object):
         if not self._optimizing:
             if self.mode in LOCAL_MODES:
                 self._prepare_for_mode(should_upload_artifacts=True)
+            elif s3_model_source:
+                # Route the S3 weight source through _prepare_for_mode so the
+                # _upload_tgi_artifacts S3 branch builds the uncompressed
+                # ModelDataSource (CompressionType="None", S3DataType="S3Prefix").
+                self.s3_model_data_url, _ = self._prepare_for_mode(model_path=s3_model_source)
             else:
                 self.s3_model_data_url, _ = self._prepare_for_mode()
 
@@ -284,10 +319,112 @@ class _ModelBuilderServers(object):
 
         model = self._create_model()
 
+        # Reset the in-memory HF_HUB_OFFLINE flag after the container is built,
+        # EXCEPT when weights are mounted from S3: those must stay offline so TGI
+        # loads from /opt/ml/model instead of phoning home to the HuggingFace Hub.
+        if "HF_HUB_OFFLINE" in self.env_vars and not s3_model_source:
+            self.env_vars.update({"HF_HUB_OFFLINE": "0"})
+
+        return model
+
+    def _build_for_hf_server(self, model_server: ModelServer) -> Model:
+        """Build a HuggingFace model for a hub-download serving container.
+
+        Generic build path shared by the vLLM, SGLang, and vLLM-omni servers. It
+        configures the container to pull the model directly from the HuggingFace Hub
+        (HF_MODEL_ID), resolves the appropriate DLC image via _auto_detect_image_uri,
+        and prepares the model for the selected mode. Server-specific tuning (sharding,
+        tensor parallelism, MAX_* limits, etc.) is intentionally left to the container
+        defaults and will be added in a follow-up.
+
+        Args:
+            model_server: The HuggingFace serving model server to build for
+                (VLLM, SGLANG, or VLLM_OMNI).
+
+        Returns:
+            Model: Configured model ready for deployment.
+        """
+        self.secret_key = ""
+        self.model_server = model_server
+
+        # Use notebook instance type if available
+        nb_instance = _get_nb_instance()
+        if nb_instance and not self._user_provided_instance_type:
+            self.instance_type = nb_instance
+            logger.debug(f"Using detected notebook instance type: {nb_instance}")
+
+        from sagemaker.serve.model_server.tgi.prepare import _create_dir_structure
+
+        _create_dir_structure(self.model_path)
+
+        if isinstance(self.model, str) and not self._is_jumpstart_model_id():
+            # These containers download the model directly from the HuggingFace Hub
+            # Todo: missing something?
+            self.env_vars.setdefault("HF_MODEL_ID", self.model)
+
+            if self.env_vars.get("HUGGING_FACE_HUB_TOKEN"):
+                self.env_vars["HF_TOKEN"] = self.env_vars.get("HUGGING_FACE_HUB_TOKEN")
+
+            self.s3_upload_path = None
+
+        self._auto_detect_image_uri()
+
+        if not self._optimizing:
+            if self.mode in LOCAL_MODES:
+                self._prepare_for_mode(should_upload_artifacts=True)
+            else:
+                self.s3_model_data_url, _ = self._prepare_for_mode()
+
+        # Cache management based on mode
+        if self.mode in LOCAL_MODES:
+            self.env_vars.update({"HF_HUB_OFFLINE": "1"})
+        else:
+            self.env_vars["HF_HOME"] = "/tmp"
+            self.env_vars["HUGGINGFACE_HUB_CACHE"] = "/tmp"
+
+        if self.mode == Mode.SAGEMAKER_ENDPOINT and not self.instance_type:
+            raise ValueError(
+                "Instance type must be provided when building for SageMaker Endpoint mode."
+            )
+
+        model = self._create_model()
+
         if "HF_HUB_OFFLINE" in self.env_vars:
             self.env_vars.update({"HF_HUB_OFFLINE": "0"})
 
         return model
+
+    def _build_for_vllm(self) -> Model:
+        """Build a HuggingFace model for the vLLM serving container.
+
+        Returns:
+            Model: Configured model ready for vLLM deployment.
+        """
+        return self._build_for_hf_server(ModelServer.VLLM)
+
+    def _build_for_sglang(self) -> Model:
+        """Build a HuggingFace model for the SGLang serving container.
+
+        Returns:
+            Model: Configured model ready for SGLang deployment.
+        """
+        return self._build_for_hf_server(ModelServer.SGLANG)
+
+    def _build_for_vllm_omni(self) -> Model:
+        """Build a HuggingFace model for the vLLM-omni (multimodal) serving container.
+
+        Returns:
+            Model: Configured model ready for vLLM-omni deployment.
+        """
+        return self._build_for_hf_server(ModelServer.VLLM_OMNI)
+
+    def _build_for_llamacpp(self) -> Model:
+        """Build a HuggingFace model for the llama.cpp serving container.
+
+        Returns:
+            Model: Configured model ready for llama.cpp deployment.
+        """
+        return self._build_for_hf_server(ModelServer.LLAMACPP)
 
     def _build_for_djl(self) -> Model:
         """Build model for DJL Serving deployment.
@@ -861,17 +998,33 @@ class _ModelBuilderServers(object):
         self.secret_key = ""
 
         # Get JumpStart model configuration
-        init_kwargs = get_init_kwargs(
+        init_kwargs_params = dict(
             model_id=self.model,
             model_version=self.model_version or "*",
             region=self.region,
             instance_type=self.instance_type,
+            sagemaker_session=self.sagemaker_session,
             tolerate_vulnerable_model=getattr(self, "tolerate_vulnerable_model", None),
             tolerate_deprecated_model=getattr(self, "tolerate_deprecated_model", None),
             config_name=getattr(self, "config_name", None),
         )
+        hub_arn = getattr(self, "hub_arn", None)
+        if hub_arn:
+            init_kwargs_params["hub_arn"] = hub_arn
+            # When the private hub content reference is named differently from
+            # the public model_id, resolve hub content by its actual name.
+            hub_content_name = getattr(self, "hub_content_name", None)
+            if hub_content_name:
+                init_kwargs_params["model_id"] = hub_content_name
+        init_kwargs = get_init_kwargs(**init_kwargs_params)
 
         # Configure image URI and environment variables
+        if not self.image_uri:
+            # Defense-in-depth: reject a hub-sourced image URI that spoofs an ECR host before it can
+            # propagate to LocalContainerMode's docker login (see check_image_uri).
+            from sagemaker.serve.validations.check_image_uri import validate_hub_ecr_address
+
+            validate_hub_ecr_address(init_kwargs.image_uri)
         self.image_uri = self.image_uri or init_kwargs.image_uri
 
         if hasattr(init_kwargs, "env") and init_kwargs.env:
@@ -883,6 +1036,45 @@ class _ModelBuilderServers(object):
             and getattr(init_kwargs, "enable_network_isolation", None) is not None
         ):
             self._enable_network_isolation = init_kwargs.enable_network_isolation
+
+        # Propagate model_reference_arn from init_kwargs so that
+        # _prepare_container_def_base can attach HubAccessConfig to the
+        # CreateModel request (required for private hub brokered access).
+        if getattr(init_kwargs, "model_reference_arn", None):
+            self.model_reference_arn = init_kwargs.model_reference_arn
+
+        # Propagate additional model data sources resolved from the JumpStart
+        # spec (e.g. speculative decoding draft models like EAGLE). The JumpStart
+        # factory (_add_additional_model_data_sources_to_kwargs) already returns
+        # these in CreateModel API shape via camel_case_to_pascal_case(...),
+        # except for two adjustments applied here, mirroring how ``container_def``
+        # treats the primary model's ``ModelDataSource``:
+        # - the JumpStart-internal ``HostingEulaKey`` is removed (it is not part
+        #   of the CreateModel API shape, request validation rejects it), and
+        # - when ``accept_eula`` is set, it is folded into each source's
+        #   ``S3DataSource.ModelAccessConfig``.
+        # Gated-source EULA enforcement is server-side, same as for the primary
+        # model: the control plane determines gatedness from the artifact's
+        # bucket and rejects CreateModel with an EULA validation error when a
+        # gated source lacks ``ModelAccessConfig`` with ``AcceptEula`` true.
+        # Without this propagation, sources declared in the spec are dropped
+        # from the CreateModel call and the container fails to find the
+        # referenced artifacts at runtime.
+        additional_model_data_sources = getattr(
+            init_kwargs, "additional_model_data_sources", None
+        )
+        if isinstance(additional_model_data_sources, list) and additional_model_data_sources:
+            accept_eula = getattr(self, "accept_eula", None)
+            prepared_sources = []
+            for source in additional_model_data_sources:
+                prepared_source = dict(source)
+                prepared_source.pop("HostingEulaKey", None)
+                if accept_eula is not None:
+                    s3_data_source = dict(prepared_source.get("S3DataSource", {}))
+                    s3_data_source["ModelAccessConfig"] = {"AcceptEula": accept_eula}
+                    prepared_source["S3DataSource"] = s3_data_source
+                prepared_sources.append(prepared_source)
+            self.additional_model_data_sources = prepared_sources
 
         # Handle model artifacts for fine-tuned models
         if hasattr(init_kwargs, "model_data") and init_kwargs.model_data:

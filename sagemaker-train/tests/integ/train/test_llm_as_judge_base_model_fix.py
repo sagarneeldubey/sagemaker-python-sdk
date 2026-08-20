@@ -70,7 +70,7 @@ REGION = "us-west-2"
 ACCOUNT_ID = "729646638167"
 
 TEST_CONFIG = {
-    "evaluator_model": "anthropic.claude-3-5-haiku-20241022-v1:0",
+    "evaluator_model": "anthropic.claude-haiku-4-5-20251001-v1:0",
     "dataset_s3_uri": f"s3://sagemaker-{REGION}-{ACCOUNT_ID}/model-customization/eval/gen_qa.jsonl",
     "builtin_metrics": ["Completeness", "Faithfulness"],
     "custom_metrics_json": json.dumps([CUSTOM_METRIC_DICT]),
@@ -96,6 +96,12 @@ def _get_latest_model_package_arn():
     return summaries[0]["ModelPackageArn"]
 
 
+# Both tests in this class run a full evaluation pipeline to completion via
+# execution.wait(..., timeout=14400). Measured on the PR gate's own CodeBuild run:
+# 2783s and 2504s -- 88 minutes for the two of them, against the project's
+# 180-minute build timeout. Everything else in that serial pass finished in under
+# 92s, so these two were the entire tail.
+@pytest.mark.gpu_intensive
 @pytest.mark.serial
 class TestLLMAsJudgeBaseModelFix:
     """Integration test for base model fix in LLMAsJudgeEvaluator"""
